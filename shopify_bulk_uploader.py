@@ -4,6 +4,7 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 import numpy as np
+import re
 
 class ShopifyCSVGenerator:
     def __init__(self, root):
@@ -16,6 +17,7 @@ class ShopifyCSVGenerator:
         self.df_mujer = None
         self.df_hombre = None
         self.df_accesorios = None
+        self.handle_cache = {}
         
         self.create_widgets()
         
@@ -25,15 +27,15 @@ class ShopifyCSVGenerator:
         main_frame.pack(fill='both', expand=True)
         
         # Título
-        ttk.Label(main_frame, text="GENERADOR CSV SHOPIFY - CON LINKS DE IMAGEN", 
+        ttk.Label(main_frame, text="GENERADOR CSV SHOPIFY - MÚLTIPLES IMÁGENES (3 MAX)", 
                  font=('Arial', 16, 'bold')).pack(pady=10)
         
         description = """
         Este programa:
         • Agrupa productos por MODELO HANSON
-        • Suma las existencias de todas las tallas
+        • Usa SKU HANSON como identificador principal ✅
+        • Detecta hasta 3 imágenes consecutivas por producto 🖼️
         • Genera CSV con estructura de variantes para Shopify
-        • Incluye los links de imagen que ya agregaste
         """
         ttk.Label(main_frame, text=description, font=('Arial', 10)).pack(pady=5)
         
@@ -69,7 +71,7 @@ class ShopifyCSVGenerator:
         # Grid de configuración
         ttk.Label(config_frame, text="Vendor:").grid(row=0, column=0, sticky='w', pady=3)
         self.vendor_entry = ttk.Entry(config_frame, width=40)
-        self.vendor_entry.insert(0, "Palacio de Hierro")
+        self.vendor_entry.insert(0, "Pieles Hanson")
         self.vendor_entry.grid(row=0, column=1, pady=3)
         
         ttk.Label(config_frame, text="Tags:").grid(row=1, column=0, sticky='w', pady=3)
@@ -83,18 +85,25 @@ class ShopifyCSVGenerator:
         self.compare_price_percent.grid(row=2, column=1, sticky='w', pady=3)
         ttk.Label(config_frame, text="(dejar 0 para no agregar)").grid(row=2, column=2, sticky='w', pady=3)
         
+        # Nuevo: Opción para manejar productos existentes
+        ttk.Label(config_frame, text="Manejo de productos:").grid(row=3, column=0, sticky='w', pady=3)
+        self.product_mode = ttk.Combobox(config_frame, width=30, state='readonly')
+        self.product_mode['values'] = ('Crear nuevos productos', 'Actualizar existentes (usar SKU como handle)')
+        self.product_mode.set('Crear nuevos productos')
+        self.product_mode.grid(row=3, column=1, pady=3)
+        
         # Opciones
         self.published_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(config_frame, text="Publicar productos automáticamente", 
-                       variable=self.published_var).grid(row=3, column=0, columnspan=2, sticky='w', pady=5)
+                       variable=self.published_var).grid(row=4, column=0, columnspan=2, sticky='w', pady=5)
         
         self.track_inventory = tk.BooleanVar(value=True)
         ttk.Checkbutton(config_frame, text="Rastrear inventario", 
-                       variable=self.track_inventory).grid(row=4, column=0, columnspan=2, sticky='w', pady=5)
+                       variable=self.track_inventory).grid(row=5, column=0, columnspan=2, sticky='w', pady=5)
         
         self.generate_seo = tk.BooleanVar(value=True)
         ttk.Checkbutton(config_frame, text="Generar SEO automáticamente", 
-                       variable=self.generate_seo).grid(row=5, column=0, columnspan=2, sticky='w', pady=5)
+                       variable=self.generate_seo).grid(row=6, column=0, columnspan=2, sticky='w', pady=5)
         
         # Botones de acción
         action_frame = ttk.Frame(main_frame)
@@ -131,6 +140,56 @@ class ShopifyCSVGenerator:
         self.log_text.see(tk.END)
         self.root.update()
     
+    def normalize_column_name(self, col_name):
+        """Normalizar nombre de columna removiendo saltos de línea y espacios extras"""
+        if pd.isna(col_name):
+            return col_name
+        # Reemplazar saltos de línea con espacio
+        normalized = str(col_name).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')
+        # Limpiar espacios múltiples
+        normalized = ' '.join(normalized.split())
+        return normalized.strip()
+    
+    def find_first_image_column(self, df):
+        """Encontrar la primera columna que contenga un link de imagen"""
+        for col_idx, col in enumerate(df.columns):
+            sample = df[col].dropna().head(5)
+            if len(sample) > 0:
+                for val in sample:
+                    val_str = str(val)
+                    if 'http' in val_str or 'www.' in val_str or '.com' in val_str or '.jpg' in val_str or '.png' in val_str:
+                        return col_idx, col
+        return None, None
+    
+    def get_image_columns_from_first(self, df):
+        """Obtener la primera columna de imagen y las 3 siguientes"""
+        first_img_idx, first_img_col = self.find_first_image_column(df)
+        
+        if first_img_idx is None:
+            return []
+        
+        image_columns = []
+        columns_list = list(df.columns)
+        
+        image_columns.append(first_img_col)
+        
+        for i in range(1, 4):
+            next_idx = first_img_idx + i
+            if next_idx < len(columns_list):
+                next_col = columns_list[next_idx]
+                sample = df[next_col].dropna().head(5)
+                if len(sample) > 0:
+                    has_url = False
+                    for val in sample:
+                        val_str = str(val)
+                        if 'http' in val_str or 'www.' in val_str or '.com' in val_str or '.jpg' in val_str or '.png' in val_str:
+                            has_url = True
+                            break
+                    if has_url:
+                        image_columns.append(next_col)
+        
+        return image_columns
+    
     def load_excel_file(self):
         """Cargar archivo Excel con links de imagen"""
         filename = filedialog.askopenfilename(
@@ -149,45 +208,84 @@ class ShopifyCSVGenerator:
                 self.df_hombre = pd.read_excel(filename, sheet_name='HOMBRE', header=2)
                 self.df_accesorios = pd.read_excel(filename, sheet_name='ACCESORIOS', header=2)
                 
-                # Limpiar y procesar DataFrames
+                # Procesar cada DataFrame
                 for df, name in [(self.df_mujer, 'MUJER'), 
                                 (self.df_hombre, 'HOMBRE'), 
                                 (self.df_accesorios, 'ACCESORIOS')]:
                     if df is not None:
-                        # Limpiar nombres de columnas
-                        df.columns = df.columns.str.strip()
+                        # Primero normalizar los nombres de columnas (remover saltos de línea)
+                        df.columns = [self.normalize_column_name(col) for col in df.columns]
                         
-                        # Renombrar columnas
-                        column_mapping = {
-                            'Modelo\r\nHanson': 'Modelo_Hanson',
-                            'Modelo\nHanson': 'Modelo_Hanson',
-                            'SKU\r\nHanson': 'SKU_Hanson',
-                            'SKU\nHanson': 'SKU_Hanson',
-                            'SKU\r\nPalacio': 'SKU_Palacio',
-                            'SKU\nPalacio': 'SKU_Palacio',
-                            'SKU Generico': 'SKU_Generico',
-                            'Nombre Hanson': 'Nombre_Hanson',
-                            'Nombre PH': 'Nombre_PH',
-                            'Descripción': 'Descripcion',
-                            'Composición y Cuidado': 'Composicion_Cuidado',
-                            'Tallaje\r\nPalacio': 'Talla',
-                            'Tallaje\nPalacio': 'Talla',
-                            'Disponibilidad en tienda': 'Stock',
-                            ' PRECIO ': 'Precio',
-                            'PRECIO': 'Precio',
-                            'Link imagen': 'Link_Imagen',
-                            'Clase (bolsa, Guantes, Bufanda)': 'Clase'
-                        }
+                        # Luego aplicar el mapeo específico para cada hoja
+                        if name == 'HOMBRE':
+                            # Mapeo específico para HOMBRE
+                            column_mapping = {
+                                'Modelo Hanson': 'Modelo_Hanson',
+                                'SKU Hanson': 'SKU_Hanson',
+                                'SKU Palacio': 'SKU_Palacio',
+                                'SKU Generico': 'SKU_Generico',
+                                'Nombre': 'Nombre_Producto',  # Mapear Nombre a Nombre_Producto
+                                'Descripción': 'Descripcion',
+                                'Detalles': 'Detalles',
+                                'Composición y Cuidado': 'Composicion_Cuidado',
+                                'Tallaje Palacio': 'Talla',
+                                'Disponibilidad en tienda': 'Stock',
+                                'PRECIO': 'Precio',
+                                'Clase (bolsa, Guantes, Bufanda)': 'Clase',
+                                'Color': 'Color',
+                                'Peso': 'Peso',
+                                'Link imagen': 'Link_Imagen'
+                            }
+                        else:
+                            # Mapeo para MUJER y ACCESORIOS
+                            column_mapping = {
+                                'Modelo Hanson': 'Modelo_Hanson',
+                                'SKU Hanson': 'SKU_Hanson',
+                                'SKU Palacio': 'SKU_Palacio',
+                                'SKU Generico': 'SKU_Generico',
+                                'Nombre Hanson': 'Nombre_Hanson',
+                                'Nombre PH': 'Nombre_PH',
+                                'Nombre': 'Nombre_Producto',  # Por si acaso
+                                'Descripción': 'Descripcion',
+                                'Detalles': 'Detalles',
+                                'Composición y Cuidado': 'Composicion_Cuidado',
+                                'Tallaje Palacio': 'Talla',
+                                'Disponibilidad en tienda': 'Stock',
+                                'PRECIO': 'Precio',
+                                ' PRECIO ': 'Precio',
+                                'Clase (bolsa, Guantes, Bufanda)': 'Clase',
+                                'Color': 'Color',
+                                'Peso': 'Peso'
+                            }
+                        
                         df.rename(columns=column_mapping, inplace=True)
                         
-                        # Contar productos únicos por Modelo Hanson
-                        unique_models = df['Modelo_Hanson'].dropna().nunique()
-                        total_rows = len(df)
+                        # Log de columnas encontradas
+                        self.log(f"{name}: Columnas procesadas", "SUCCESS")
                         
-                        # Verificar columna de imagen
-                        has_images = df['Link_Imagen'].notna().sum() if 'Link_Imagen' in df.columns else 0
+                        # Verificar columnas críticas
+                        if 'Modelo_Hanson' in df.columns:
+                            unique_models = df['Modelo_Hanson'].dropna().nunique()
+                            self.log(f"  • Modelos únicos: {unique_models}", "SUCCESS")
                         
-                        self.log(f"{name}: {unique_models} productos únicos, {total_rows} variantes, {has_images} con imagen", "SUCCESS")
+                        # Verificar columna de nombre según la hoja
+                        if name == 'HOMBRE' and 'Nombre_Producto' in df.columns:
+                            nombres_validos = df['Nombre_Producto'].notna().sum()
+                            self.log(f"  • Productos con nombre: {nombres_validos}", "SUCCESS")
+                        elif 'Nombre_PH' in df.columns or 'Nombre_Hanson' in df.columns:
+                            nombres_validos = 0
+                            if 'Nombre_PH' in df.columns:
+                                nombres_validos += df['Nombre_PH'].notna().sum()
+                            if 'Nombre_Hanson' in df.columns:
+                                nombres_validos += df['Nombre_Hanson'].notna().sum()
+                            self.log(f"  • Productos con nombre: {nombres_validos}", "SUCCESS")
+                        
+                        # Encontrar columnas de imagen
+                        image_cols = self.get_image_columns_from_first(df)
+                        if image_cols:
+                            self.log(f"  • Columnas de imagen detectadas: {len(image_cols)}", "SUCCESS")
+                        else:
+                            self.log(f"  • ⚠️ No se detectaron columnas de imagen", "WARNING")
                 
                 self.log("✅ Archivo cargado correctamente", "SUCCESS")
                 
@@ -203,6 +301,38 @@ class ShopifyCSVGenerator:
             self.output_label.config(text=directory)
             self.log(f"Carpeta de salida: {directory}", "SUCCESS")
     
+    def get_or_create_handle(self, modelo_hanson, sku_hanson=None):
+        """Obtener o crear un handle consistente para un producto"""
+        if self.product_mode.get() == 'Actualizar existentes (usar SKU como handle)' and sku_hanson:
+            handle = str(sku_hanson).strip()
+        else:
+            if modelo_hanson not in self.handle_cache:
+                self.handle_cache[modelo_hanson] = self.sanitize_handle(str(modelo_hanson))
+            handle = self.handle_cache[modelo_hanson]
+        
+        return handle
+    
+    def collect_product_images(self, group, df):
+        """Recolectar hasta 3 imágenes consecutivas del producto"""
+        images = []
+        image_cols = self.get_image_columns_from_first(df)
+        
+        if not image_cols:
+            return images
+        
+        for _, row in group.iterrows():
+            for col in image_cols[:3]:
+                if col in row.index:
+                    img_url = row[col]
+                    if pd.notna(img_url) and str(img_url).strip():
+                        img_str = str(img_url).strip()
+                        if ('http' in img_str or 'www.' in img_str) and img_str not in images:
+                            images.append(img_str)
+                            if len(images) >= 3:
+                                return images
+        
+        return images
+    
     def generate_shopify_csv(self):
         """Generar CSV en formato Shopify agrupando por Modelo Hanson"""
         if not self.excel_file or not self.output_dir:
@@ -212,13 +342,15 @@ class ShopifyCSVGenerator:
         try:
             self.generate_btn.config(state='disabled')
             self.progress['value'] = 0
+            self.handle_cache.clear()
             
             self.log("="*60)
-            self.log("GENERANDO CSV PARA SHOPIFY")
+            self.log("GENERANDO CSV PARA SHOPIFY CON MÚLTIPLES IMÁGENES")
             self.log("="*60)
             
             shopify_rows = []
             total_products = 0
+            total_images_added = 0
             
             # Procesar cada categoría
             categories = [
@@ -245,35 +377,70 @@ class ShopifyCSVGenerator:
                     
                     total_products += 1
                     
+                    # Obtener el primer SKU_Hanson del grupo
+                    first_sku = group['SKU_Hanson'].iloc[0] if 'SKU_Hanson' in group.columns else None
+                    
+                    # Obtener handle consistente
+                    product_handle = self.get_or_create_handle(modelo_hanson, first_sku)
+                    
                     # Ordenar grupo por talla si existe
                     if 'Talla' in group.columns:
                         group = group.sort_values('Talla')
                     
-                    # Primera fila tiene toda la información del producto
-                    first_variant = True
+                    # Recolectar imágenes del producto
+                    all_images = self.collect_product_images(group, df)
                     
-                    # Calcular stock total sumando todas las variantes
+                    if all_images:
+                        total_images_added += len(all_images)
+                        self.log(f"  • {modelo_hanson}: {len(all_images)} imagen(es) encontrada(s)")
+                    
+                    # Calcular stock total
                     total_stock = group['Stock'].sum() if 'Stock' in group.columns else 0
                     
-                    # Obtener imagen del primer registro que tenga
-                    imagen_url = None
-                    for _, row in group.iterrows():
-                        if pd.notna(row.get('Link_Imagen', '')):
-                            imagen_url = row['Link_Imagen']
-                            break
+                    # Variable para rastrear si ya agregamos las imágenes extra
+                    images_added = False
                     
                     # Procesar cada variante (talla)
-                    for idx, row in group.iterrows():
-                        shopify_row = self.create_shopify_row(
-                            row, 
-                            category_name, 
-                            modelo_hanson,
-                            is_first_variant=first_variant,
-                            image_url=imagen_url,
-                            total_stock=total_stock
-                        )
-                        shopify_rows.append(shopify_row)
-                        first_variant = False
+                    for variant_idx, (idx, row) in enumerate(group.iterrows()):
+                        is_first_variant = (variant_idx == 0)
+                        
+                        if is_first_variant:
+                            # Primera variante con primera imagen
+                            shopify_row = self.create_shopify_row(
+                                row, 
+                                category_name, 
+                                modelo_hanson,
+                                product_handle,
+                                is_first_variant=True,
+                                image_url=all_images[0] if all_images else None,
+                                image_position=1,
+                                total_stock=total_stock
+                            )
+                            shopify_rows.append(shopify_row)
+                            
+                            # Agregar filas para imágenes adicionales
+                            if not images_added and len(all_images) > 1:
+                                for img_idx, img_url in enumerate(all_images[1:], start=2):
+                                    image_row = self.create_image_row(
+                                        product_handle,
+                                        img_url,
+                                        img_idx
+                                    )
+                                    shopify_rows.append(image_row)
+                                images_added = True
+                        else:
+                            # Variantes adicionales
+                            shopify_row = self.create_shopify_row(
+                                row, 
+                                category_name, 
+                                modelo_hanson,
+                                product_handle,
+                                is_first_variant=False,
+                                image_url=None,
+                                image_position=None,
+                                total_stock=total_stock
+                            )
+                            shopify_rows.append(shopify_row)
                     
                     # Actualizar progreso
                     self.progress['value'] = (total_products / (len(grouped) * 3)) * 100
@@ -312,13 +479,14 @@ class ShopifyCSVGenerator:
             
             # Guardar CSV
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            csv_filename = f"shopify_import_{timestamp}.csv"
+            mode_suffix = "update" if self.product_mode.get() == 'Actualizar existentes (usar SKU como handle)' else "new"
+            csv_filename = f"shopify_import_HANSON_{mode_suffix}_{timestamp}.csv"
             csv_path = os.path.join(self.output_dir, csv_filename)
             
             shopify_df.to_csv(csv_path, index=False, encoding='utf-8-sig')
             
             # Generar reporte
-            self.generate_report(shopify_df, csv_filename, total_products)
+            self.generate_report(shopify_df, csv_filename, total_products, total_images_added)
             
             self.progress['value'] = 100
             
@@ -326,14 +494,18 @@ class ShopifyCSVGenerator:
             self.log(f"✅ CSV GENERADO EXITOSAMENTE", "SUCCESS")
             self.log(f"📁 Archivo: {csv_filename}", "SUCCESS")
             self.log(f"📦 Productos únicos: {total_products}", "SUCCESS")
+            self.log(f"🖼️ Total de imágenes: {total_images_added}", "SUCCESS")
             self.log(f"📝 Total de filas: {len(shopify_df)}", "SUCCESS")
+            self.log(f"⚙️ Modo: {self.product_mode.get()}", "SUCCESS")
             self.log("="*60)
             
             # Preguntar si abrir carpeta
             if messagebox.askyesno("Proceso Completado", 
                                   f"CSV generado exitosamente!\n\n"
                                   f"• Productos: {total_products}\n"
-                                  f"• Variantes: {len(shopify_df)}\n\n"
+                                  f"• Imágenes totales: {total_images_added}\n"
+                                  f"• Filas totales: {len(shopify_df)}\n"
+                                  f"• Modo: {self.product_mode.get()}\n\n"
                                   f"¿Deseas abrir la carpeta de salida?"):
                 if os.name == 'nt':
                     os.startfile(self.output_dir)
@@ -347,20 +519,56 @@ class ShopifyCSVGenerator:
             self.generate_btn.config(state='normal')
             self.progress['value'] = 0
     
-    def create_shopify_row(self, variant_row, category, modelo_hanson, is_first_variant, image_url, total_stock):
-        """Crear una fila para Shopify"""
+    def create_image_row(self, handle, image_url, position):
+        """Crear fila solo para imagen adicional"""
+        row = {}
+        row['Handle'] = handle
+        row['Image Src'] = str(image_url).strip()
+        row['Image Position'] = str(position)
+        return row
+    
+    def create_shopify_row(self, variant_row, category, modelo_hanson, handle, is_first_variant, 
+                          image_url=None, image_position=None, total_stock=0):
+        """Crear una fila para Shopify con SKU HANSON como principal"""
         row = {}
         
-        # Handle único basado en Modelo Hanson
-        handle = self.sanitize_handle(str(modelo_hanson))
+        # Handle único
         row['Handle'] = handle
         
         # Información que solo va en la primera variante
         if is_first_variant:
-            # Título
-            nombre_ph = variant_row.get('Nombre_PH', '')
-            nombre_hanson = variant_row.get('Nombre_Hanson', '')
-            row['Title'] = nombre_ph if pd.notna(nombre_ph) else nombre_hanson
+            # TÍTULO - LÓGICA CORREGIDA PARA CADA CATEGORÍA
+            if category == 'HOMBRE':
+                # Para HOMBRE, usar la columna Nombre_Producto (mapeada desde "Nombre")
+                nombre = variant_row.get('Nombre_Producto', '')
+                if pd.notna(nombre) and str(nombre).strip():
+                    row['Title'] = str(nombre).strip()
+                else:
+                    # Si no hay nombre, usar la clase o modelo como fallback
+                    clase = variant_row.get('Clase', '')
+                    if pd.notna(clase) and str(clase).strip():
+                        row['Title'] = f"{clase} {category} - {modelo_hanson}"
+                    else:
+                        row['Title'] = f"Producto {category} - {modelo_hanson}"
+            else:
+                # Para MUJER y ACCESORIOS, usar Nombre_Hanson o Nombre_PH
+                nombre_hanson = variant_row.get('Nombre_Hanson', '')
+                nombre_ph = variant_row.get('Nombre_PH', '')
+                nombre_producto = variant_row.get('Nombre_Producto', '')
+                
+                if pd.notna(nombre_hanson) and str(nombre_hanson).strip():
+                    row['Title'] = str(nombre_hanson).strip()
+                elif pd.notna(nombre_ph) and str(nombre_ph).strip():
+                    row['Title'] = str(nombre_ph).strip()
+                elif pd.notna(nombre_producto) and str(nombre_producto).strip():
+                    row['Title'] = str(nombre_producto).strip()
+                else:
+                    # Fallback
+                    clase = variant_row.get('Clase', '')
+                    if pd.notna(clase) and str(clase).strip():
+                        row['Title'] = f"{clase} {category} - {modelo_hanson}"
+                    else:
+                        row['Title'] = f"Producto {category} - {modelo_hanson}"
             
             # Descripción HTML
             descripcion = variant_row.get('Descripcion', '')
@@ -375,8 +583,7 @@ class ShopifyCSVGenerator:
             if pd.notna(composicion) and str(composicion).strip():
                 body_html += f"<p><strong>Composición y Cuidado:</strong> {composicion}</p>"
             
-            # Agregar información del stock total
-            body_html += f"<p><strong>Stock Total:</strong> {int(total_stock)} unidades disponibles</p>"
+            body_html += f"<p><strong>Modelo:</strong> {modelo_hanson}</p>"
             
             row['Body (HTML)'] = body_html
             
@@ -399,7 +606,7 @@ class ShopifyCSVGenerator:
             # Imagen
             if image_url and pd.notna(image_url):
                 row['Image Src'] = str(image_url).strip()
-                row['Image Position'] = '1'
+                row['Image Position'] = str(image_position) if image_position else '1'
                 row['Image Alt Text'] = row['Title']
             
             # SEO
@@ -419,9 +626,7 @@ class ShopifyCSVGenerator:
             # Gift card
             row['Gift Card'] = 'FALSE'
         
-        # Información de variante (siempre se llena para cada talla)
-        
-        # Opciones de variante
+        # Información de variante (siempre se llena)
         row['Option1 Name'] = 'Talla' if is_first_variant else ''
         talla = variant_row.get('Talla', 'Única')
         row['Option1 Value'] = talla if pd.notna(talla) else 'Única'
@@ -432,10 +637,29 @@ class ShopifyCSVGenerator:
             row['Option2 Name'] = 'Color' if is_first_variant else ''
             row['Option2 Value'] = str(color).strip()
         
-        # SKU de la variante (SKU único por talla)
-        sku_palacio = variant_row.get('SKU_Palacio', '')
+        # SKU - Evitar notación científica
         sku_hanson = variant_row.get('SKU_Hanson', '')
-        row['Variant SKU'] = str(sku_palacio) if pd.notna(sku_palacio) else str(sku_hanson)
+        sku_palacio = variant_row.get('SKU_Palacio', '')
+        
+        # Formatear SKU para evitar notación científica
+        if pd.notna(sku_hanson):
+            try:
+                # Si es un número, formatearlo sin decimales
+                sku_val = float(sku_hanson)
+                row['Variant SKU'] = str(int(sku_val))
+                row['Variant Barcode'] = str(int(sku_val))
+            except:
+                row['Variant SKU'] = str(sku_hanson)
+                row['Variant Barcode'] = str(sku_hanson)
+        elif pd.notna(sku_palacio):
+            try:
+                sku_val = float(sku_palacio)
+                row['Variant SKU'] = str(int(sku_val))
+            except:
+                row['Variant SKU'] = str(sku_palacio)
+        else:
+            row['Variant SKU'] = ''
+            row['Variant Barcode'] = ''
         
         # Precio
         precio = variant_row.get('Precio', '0')
@@ -451,7 +675,7 @@ class ShopifyCSVGenerator:
         except:
             pass
         
-        # Inventario de esta variante específica
+        # Inventario
         stock = variant_row.get('Stock', 0)
         try:
             stock_num = int(float(stock)) if pd.notna(stock) else 0
@@ -461,9 +685,6 @@ class ShopifyCSVGenerator:
         row['Variant Inventory Qty'] = stock_num
         row['Variant Inventory Policy'] = 'deny'
         row['Variant Inventory Tracker'] = 'shopify' if self.track_inventory.get() else ''
-        
-        # Código de barras
-        row['Variant Barcode'] = str(sku_hanson) if pd.notna(sku_hanson) else ''
         
         # Peso
         peso = variant_row.get('Peso', '')
@@ -487,7 +708,6 @@ class ShopifyCSVGenerator:
             return "0"
         
         price_str = str(price)
-        # Eliminar símbolos de moneda y espacios
         price_str = price_str.replace('$', '').replace(',', '').replace(' ', '')
         
         try:
@@ -498,18 +718,13 @@ class ShopifyCSVGenerator:
     
     def sanitize_handle(self, text):
         """Crear handle válido para Shopify"""
-        import re
-        # Convertir a minúsculas
         handle = text.lower()
-        # Reemplazar caracteres especiales
-        handle = re.sub(r'[^a-z0-9]+', '-', handle)
-        # Eliminar guiones múltiples
+        handle = re.sub(r'[^a-z0-9\-_]+', '-', handle)
         handle = re.sub(r'-+', '-', handle)
-        # Eliminar guiones al inicio y final
         handle = handle.strip('-')
         return handle
     
-    def generate_report(self, df, filename, total_products):
+    def generate_report(self, df, filename, total_products, total_images):
         """Generar reporte detallado"""
         try:
             report_path = os.path.join(self.output_dir, f"reporte_{filename.replace('.csv', '.txt')}")
@@ -520,41 +735,15 @@ class ShopifyCSVGenerator:
                 f.write(f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f.write(f"Archivo generado: {filename}\n\n")
                 
-                f.write("RESUMEN:\n")
-                f.write("-" * 30 + "\n")
-                f.write(f"• Productos únicos (Modelo Hanson): {total_products}\n")
-                f.write(f"• Total de variantes: {len(df)}\n")
-                f.write(f"• Con imagen: {df['Image Src'].notna().sum()}\n")
-                f.write(f"• Con precio: {(df['Variant Price'] != '0').sum()}\n")
-                f.write(f"• Con inventario: {(df['Variant Inventory Qty'] > 0).sum()}\n\n")
+                # Resumen por categoría
+                for cat in ['MUJER', 'HOMBRE', 'ACCESORIOS']:
+                    cat_products = df[df['Product Category'] == cat]['Handle'].nunique()
+                    if cat_products > 0:
+                        f.write(f"{cat}: {cat_products} productos\n")
                 
-                # Stock total
-                total_inventory = df['Variant Inventory Qty'].sum()
-                f.write(f"• Stock total sumado: {int(total_inventory)} unidades\n\n")
-                
-                f.write("DISTRIBUCIÓN POR CATEGORÍA:\n")
-                f.write("-" * 30 + "\n")
-                category_counts = df.groupby('Product Category')['Handle'].nunique()
-                for cat, count in category_counts.items():
-                    f.write(f"• {cat}: {count} productos\n")
-                
-                # Productos sin imagen
-                no_image = df[df['Image Src'].isna() | (df['Image Src'] == '')]['Handle'].unique()
-                if len(no_image) > 0:
-                    f.write(f"\n⚠️ PRODUCTOS SIN IMAGEN ({len(no_image)}):\n")
-                    f.write("-" * 30 + "\n")
-                    for handle in no_image[:10]:  # Mostrar máximo 10
-                        f.write(f"• {handle}\n")
-                    if len(no_image) > 10:
-                        f.write(f"... y {len(no_image) - 10} más\n")
-                
-                f.write("\n✅ LISTO PARA IMPORTAR EN SHOPIFY\n")
-                f.write("-" * 30 + "\n")
-                f.write("1. Ve a Shopify Admin > Productos\n")
-                f.write("2. Click en 'Importar'\n")
-                f.write("3. Selecciona este archivo CSV\n")
-                f.write("4. Revisa el mapeo de columnas\n")
-                f.write("5. Importa los productos\n")
+                f.write(f"\nTotal productos: {total_products}\n")
+                f.write(f"Total imágenes: {total_images}\n")
+                f.write(f"Total filas CSV: {len(df)}\n")
             
             self.log(f"✓ Reporte generado: {os.path.basename(report_path)}", "SUCCESS")
             
@@ -571,10 +760,6 @@ class ShopifyCSVGenerator:
         
         summary = "RESUMEN DE PRODUCTOS\n" + "="*40 + "\n\n"
         
-        total_products = 0
-        total_variants = 0
-        total_stock = 0
-        
         for name, df in [('MUJER', self.df_mujer), 
                         ('HOMBRE', self.df_hombre), 
                         ('ACCESORIOS', self.df_accesorios)]:
@@ -582,22 +767,25 @@ class ShopifyCSVGenerator:
                 df_valid = df[df['Modelo_Hanson'].notna()]
                 unique = df_valid['Modelo_Hanson'].nunique()
                 variants = len(df_valid)
-                stock = df_valid['Stock'].sum() if 'Stock' in df_valid.columns else 0
                 
                 summary += f"{name}:\n"
                 summary += f"  • Productos únicos: {unique}\n"
-                summary += f"  • Variantes (tallas): {variants}\n"
-                summary += f"  • Stock total: {int(stock)} unidades\n"
-                summary += f"  • Con imagen: {df_valid['Link_Imagen'].notna().sum() if 'Link_Imagen' in df_valid.columns else 0}\n\n"
+                summary += f"  • Variantes: {variants}\n"
                 
-                total_products += unique
-                total_variants += variants
-                total_stock += stock
-        
-        summary += f"TOTAL GENERAL:\n"
-        summary += f"  • Productos únicos: {total_products}\n"
-        summary += f"  • Total variantes: {total_variants}\n"
-        summary += f"  • Stock total: {int(total_stock)} unidades\n"
+                # Verificar títulos según categoría
+                if name == 'HOMBRE':
+                    if 'Nombre_Producto' in df_valid.columns:
+                        titles_ok = df_valid['Nombre_Producto'].notna().sum()
+                        summary += f"  • Productos con título: {titles_ok}/{variants}\n"
+                else:
+                    titles_ok = 0
+                    if 'Nombre_PH' in df_valid.columns:
+                        titles_ok += df_valid['Nombre_PH'].notna().sum()
+                    if 'Nombre_Hanson' in df_valid.columns:
+                        titles_ok = max(titles_ok, df_valid['Nombre_Hanson'].notna().sum())
+                    summary += f"  • Productos con título: {titles_ok}/{variants}\n"
+                
+                summary += "\n"
         
         self.log(summary)
         messagebox.showinfo("Resumen", summary)
@@ -613,29 +801,28 @@ class ShopifyCSVGenerator:
             if df is not None and not df.empty:
                 df_valid = df[df['Modelo_Hanson'].notna()]
                 
-                # Verificar campos críticos
-                if 'SKU_Palacio' not in df_valid.columns and 'SKU_Hanson' not in df_valid.columns:
-                    issues.append(f"❌ {name}: Sin columnas de SKU")
-                
-                # SKUs vacíos
-                if 'SKU_Palacio' in df_valid.columns:
-                    empty_skus = df_valid['SKU_Palacio'].isna().sum()
+                # Verificar SKU_Hanson
+                if 'SKU_Hanson' not in df_valid.columns:
+                    issues.append(f"❌ {name}: Sin columna SKU_Hanson")
+                else:
+                    empty_skus = df_valid['SKU_Hanson'].isna().sum()
                     if empty_skus > 0:
-                        warnings.append(f"⚠️ {name}: {empty_skus} variantes sin SKU Palacio")
+                        warnings.append(f"⚠️ {name}: {empty_skus} variantes sin SKU_Hanson")
                 
-                # Precios vacíos
-                if 'Precio' in df_valid.columns:
-                    empty_prices = df_valid['Precio'].isna().sum()
-                    if empty_prices > 0:
-                        warnings.append(f"⚠️ {name}: {empty_prices} variantes sin precio")
-                
-                # Imágenes
-                if 'Link_Imagen' in df_valid.columns:
-                    no_images = df_valid.groupby('Modelo_Hanson')['Link_Imagen'].apply(
-                        lambda x: x.notna().sum() == 0
-                    ).sum()
-                    if no_images > 0:
-                        warnings.append(f"⚠️ {name}: {no_images} productos sin imagen")
+                # Verificar títulos según categoría
+                if name == 'HOMBRE':
+                    if 'Nombre_Producto' not in df_valid.columns:
+                        issues.append(f"❌ {name}: Sin columna de nombre de producto")
+                    else:
+                        empty_names = df_valid['Nombre_Producto'].isna().sum()
+                        if empty_names > 0:
+                            warnings.append(f"⚠️ {name}: {empty_names} productos sin título")
+                else:
+                    has_name = False
+                    if 'Nombre_PH' in df_valid.columns or 'Nombre_Hanson' in df_valid.columns:
+                        has_name = True
+                    if not has_name:
+                        issues.append(f"❌ {name}: Sin columna de nombre")
         
         # Mostrar resultados
         if issues or warnings:
@@ -648,7 +835,10 @@ class ShopifyCSVGenerator:
             messagebox.showwarning("Validación", message)
             self.log(message, "WARNING")
         else:
-            messagebox.showinfo("Validación", "✅ Todos los datos están correctos")
+            messagebox.showinfo("Validación", 
+                               "✅ Todos los datos están correctos\n"
+                               "✅ Columnas mapeadas correctamente\n"
+                               "✅ Productos de HOMBRE con títulos correctos")
             self.log("✅ Validación exitosa", "SUCCESS")
     
     def preview_data(self):
@@ -657,16 +847,13 @@ class ShopifyCSVGenerator:
             messagebox.showinfo("Info", "Primero carga un archivo Excel")
             return
         
-        # Crear ventana de vista previa
         preview_window = tk.Toplevel(self.root)
         preview_window.title("Vista Previa de Datos")
-        preview_window.geometry("1200x600")
+        preview_window.geometry("1400x600")
         
-        # Notebook para pestañas
         notebook = ttk.Notebook(preview_window)
         notebook.pack(fill='both', expand=True, padx=5, pady=5)
         
-        # Crear pestaña para cada categoría
         for name, df in [('MUJER', self.df_mujer), 
                         ('HOMBRE', self.df_hombre), 
                         ('ACCESORIOS', self.df_accesorios)]:
@@ -674,18 +861,22 @@ class ShopifyCSVGenerator:
                 frame = ttk.Frame(notebook)
                 notebook.add(frame, text=name)
                 
-                # Crear Treeview
                 tree_frame = ttk.Frame(frame)
                 tree_frame.pack(fill='both', expand=True)
                 
                 # Columnas a mostrar
-                columns = ['Modelo_Hanson', 'SKU_Palacio', 'Nombre_PH', 'Talla', 
-                          'Stock', 'Precio', 'Link_Imagen']
+                if name == 'HOMBRE':
+                    columns = ['Modelo_Hanson', 'SKU_Hanson', 'Nombre_Producto', 'Talla', 'Stock', 'Precio']
+                else:
+                    columns = ['Modelo_Hanson', 'SKU_Hanson', 'Nombre_PH', 'Talla', 'Stock', 'Precio']
+                
+                # Filtrar columnas que existan
+                columns = [col for col in columns if col in df.columns]
                 
                 tree = ttk.Treeview(tree_frame, columns=columns, show='headings', height=20)
                 
                 for col in columns:
-                    tree.heading(col, text=col)
+                    tree.heading(col, text=col.replace('_', ' '))
                     tree.column(col, width=150)
                 
                 # Scrollbars
@@ -693,19 +884,26 @@ class ShopifyCSVGenerator:
                 hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=tree.xview)
                 tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
                 
-                # Llenar datos (primeras 100 filas)
+                # Llenar datos
                 df_preview = df.head(100)
                 for idx, row in df_preview.iterrows():
                     values = []
                     for col in columns:
                         val = row.get(col, '')
                         if pd.notna(val):
-                            values.append(str(val)[:50])  # Limitar longitud
+                            # Evitar notación científica en SKUs
+                            if 'SKU' in col:
+                                try:
+                                    val_num = float(val)
+                                    values.append(str(int(val_num)))
+                                except:
+                                    values.append(str(val)[:50])
+                            else:
+                                values.append(str(val)[:50])
                         else:
                             values.append('')
                     tree.insert('', 'end', values=values)
                 
-                # Layout
                 tree.grid(row=0, column=0, sticky='nsew')
                 vsb.grid(row=0, column=1, sticky='ns')
                 hsb.grid(row=1, column=0, sticky='ew')
